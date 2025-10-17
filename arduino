@@ -1,0 +1,401 @@
+// ================================================================
+// SEGUIDOR DE LINHA - PROVA COMPETIÇÃO
+// 3 Sensores IR - Arduino UNO
+// Otimizado para: Gaps, Cruzamentos, Curvas 90°, Redutores
+// ================================================================
+
+// ========== PINOS DOS SENSORES ==========
+#define SENSOR_ESQ A0      // Sensor Esquerdo
+#define SENSOR_CENTRO A1   // Sensor Central  
+#define SENSOR_DIR A2      // Sensor Direito
+
+// ========== PINOS DOS MOTORES ==========
+#define MOTOR_ESQ_IN1 2    // Motor Esquerdo - IN1
+#define MOTOR_ESQ_IN2 3    // Motor Esquerdo - IN2
+#define MOTOR_DIR_IN3 4    // Motor Direito - IN3
+#define MOTOR_DIR_IN4 5    // Motor Direito - IN4
+#define MOTOR_ESQ_ENA 6    // PWM Motor Esquerdo
+#define MOTOR_DIR_ENB 7    // PWM Motor Direito
+
+// ========== VELOCIDADES (AJUSTE CONFORME SEU ROBÔ) ==========
+#define VEL_MAXIMA 220      // Velocidade em retas
+#define VEL_NORMAL 180      // Velocidade padrão
+#define VEL_CURVA 140       // Velocidade em curvas suaves
+#define VEL_CURVA_FORTE 110 // Velocidade em curvas 90°
+#define VEL_REDUTOR 100     // Velocidade sobre lombadas
+#define VEL_GAP 160         // Velocidade ao passar gap
+#define VEL_BUSCA 130       // Velocidade ao buscar linha
+
+// ========== TEMPOS E DELAYS ==========
+#define TEMPO_CRUZAMENTO 250    // Tempo para passar cruzamento completo
+#define TEMPO_GAP_CURTO 300     // Detecta gap curto (continua reto)
+#define TEMPO_GAP_LONGO 600     // Busca ativa após esse tempo
+#define TEMPO_CURVA_90 400      // Tempo para executar curva 90°
+#define TEMPO_REDUTOR 800       // Tempo ao detectar redutor (vai devagar)
+#define DELAY_LEITURA 8         // Delay entre leituras
+
+// ========== CONTADORES E CONTROLE ==========
+int sensorE, sensorC, sensorD;
+unsigned long tempoUltimaLinha = 0;
+unsigned long tempoInicio = 0;
+int ultimaDirecao = 0;          // -1=esq, 0=centro, 1=dir
+int contadorCruzamentos = 0;
+int contadorGaps = 0;
+bool emReductor = false;
+unsigned long tempoReductor = 0;
+
+// ========== ESTADOS DO ROBÔ ==========
+enum Estado {
+  SEGUINDO_LINHA,
+  EM_CRUZAMENTO,
+  EM_GAP,
+  EM_CURVA_90,
+  EM_REDUTOR,
+  BUSCANDO_LINHA,
+  PERDIDO
+};
+Estado estadoAtual = SEGUINDO_LINHA;
+
+void setup() {
+  Serial.begin(115200);
+  Serial.println("========================================");
+  Serial.println("  SEGUIDOR DE LINHA - MODO COMPETIÇÃO");
+  Serial.println("========================================");
+  
+  // Configura sensores
+  pinMode(SENSOR_ESQ, INPUT);
+  pinMode(SENSOR_CENTRO, INPUT);
+  pinMode(SENSOR_DIR, INPUT);
+  
+  // Configura motores
+  pinMode(MOTOR_ESQ_IN1, OUTPUT);
+  pinMode(MOTOR_ESQ_IN2, OUTPUT);
+  pinMode(MOTOR_DIR_IN3, OUTPUT);
+  pinMode(MOTOR_DIR_IN4, OUTPUT);
+  pinMode(MOTOR_ESQ_ENA, OUTPUT);
+  pinMode(MOTOR_DIR_ENB, OUTPUT);
+  
+  Serial.println("\n[!] Posicione o robô na linha de partida");
+  Serial.println("[!] Iniciando em 3 segundos...\n");
+  delay(3000);
+  
+  tempoInicio = millis();
+  Serial.println(">>> LARGADA! <<<\n");
+}
+
+void loop() {
+  lerSensores();
+  verificarTempo();
+  
+  // ============================================================
+  // PRIORIDADE 1: DETECTAR TODOS OS SENSORES (CRUZAMENTO/REDUTOR)
+  // ============================================================
+  if (sensorE == HIGH && sensorC == HIGH && sensorD == HIGH) {
+    tratarTodosSensoresAtivos();
+    return;
+  }
+  
+  // ============================================================
+  // PRIORIDADE 2: SENSOR CENTRAL ATIVO (LINHA RETA)
+  // ============================================================
+  if (sensorC == HIGH && sensorE == LOW && sensorD == LOW) {
+    estadoAtual = SEGUINDO_LINHA;
+    Serial.println("→ RETO");
+    
+    if (emReductor) {
+      moverFrente(VEL_REDUTOR, VEL_REDUTOR);
+    } else {
+      moverFrente(VEL_MAXIMA, VEL_MAXIMA);
+    }
+    
+    ultimaDirecao = 0;
+    tempoUltimaLinha = millis();
+    verificarFimReductor();
+  }
+  
+  // ============================================================
+  // PRIORIDADE 3: CENTRO + ESQUERDA (CURVA SUAVE ESQUERDA)
+  // ============================================================
+  else if (sensorC == HIGH && sensorE == HIGH) {
+    estadoAtual = SEGUINDO_LINHA;
+    Serial.println("↖ Curva suave ESQUERDA");
+    moverFrente(VEL_CURVA, VEL_NORMAL);
+    ultimaDirecao = -1;
+    tempoUltimaLinha = millis();
+  }
+  
+  // ============================================================
+  // PRIORIDADE 4: CENTRO + DIREITA (CURVA SUAVE DIREITA)
+  // ============================================================
+  else if (sensorC == HIGH && sensorD == HIGH) {
+    estadoAtual = SEGUINDO_LINHA;
+    Serial.println("↗ Curva suave DIREITA");
+    moverFrente(VEL_NORMAL, VEL_CURVA);
+    ultimaDirecao = 1;
+    tempoUltimaLinha = millis();
+  }
+  
+  // ============================================================
+  // PRIORIDADE 5: SOMENTE ESQUERDA (CURVA 90° ESQUERDA)
+  // ============================================================
+  else if (sensorE == HIGH && sensorC == LOW && sensorD == LOW) {
+    estadoAtual = EM_CURVA_90;
+    Serial.println("⤺ CURVA 90° ESQUERDA");
+    executarCurva90Esquerda();
+    ultimaDirecao = -1;
+    tempoUltimaLinha = millis();
+  }
+  
+  // ============================================================
+  // PRIORIDADE 6: SOMENTE DIREITA (CURVA 90° DIREITA)
+  // ============================================================
+  else if (sensorD == HIGH && sensorC == LOW && sensorE == LOW) {
+    estadoAtual = EM_CURVA_90;
+    Serial.println("⤻ CURVA 90° DIREITA");
+    executarCurva90Direita();
+    ultimaDirecao = 1;
+    tempoUltimaLinha = millis();
+  }
+  
+  // ============================================================
+  // PRIORIDADE 7: ESQUERDA + DIREITA (SEM CENTRO - SITUAÇÃO RARA)
+  // ============================================================
+  else if (sensorE == HIGH && sensorD == HIGH && sensorC == LOW) {
+    Serial.println("⚠ E+D detectado - Avançando");
+    moverFrente(VEL_NORMAL, VEL_NORMAL);
+    tempoUltimaLinha = millis();
+  }
+  
+  // ============================================================
+  // PRIORIDADE 8: NENHUM SENSOR (GAP OU LINHA PERDIDA)
+  // ============================================================
+  else if (sensorE == LOW && sensorC == LOW && sensorD == LOW) {
+    tratarGapOuPerdido();
+  }
+  
+  delay(DELAY_LEITURA);
+}
+
+// ================================================================
+// FUNÇÕES DE TRATAMENTO DE SITUAÇÕES ESPECIAIS
+// ================================================================
+
+void tratarTodosSensoresAtivos() {
+  unsigned long tempoSemReductor = millis() - tempoReductor;
+  
+  // Se passou há pouco tempo por um redutor, pode ser ruído
+  if (emReductor || tempoSemReductor < 500) {
+    Serial.println("◆ Ainda em REDUTOR - Passando devagar");
+    estadoAtual = EM_REDUTOR;
+    moverFrente(VEL_REDUTOR, VEL_REDUTOR);
+    delay(100);
+    return;
+  }
+  
+  // Avança um pouco para determinar se é cruzamento ou redutor
+  moverFrente(VEL_NORMAL, VEL_NORMAL);
+  delay(80);
+  lerSensores();
+  
+  // Se ainda todos sensores ativos = REDUTOR
+  if (sensorE == HIGH && sensorC == HIGH && sensorD == HIGH) {
+    estadoAtual = EM_REDUTOR;
+    emReductor = true;
+    tempoReductor = millis();
+    contadorGaps++; // Conta como obstáculo
+    
+    Serial.println("╔═══════════════════════════╗");
+    Serial.println("║  REDUTOR DE VELOCIDADE!   ║");
+    Serial.println("╚═══════════════════════════╝");
+    
+    moverFrente(VEL_REDUTOR, VEL_REDUTOR);
+    delay(TEMPO_REDUTOR);
+    
+  } else {
+    // É um CRUZAMENTO
+    estadoAtual = EM_CRUZAMENTO;
+    contadorCruzamentos++;
+    
+    Serial.println("╔═══════════════════════════╗");
+    Serial.print("║   CRUZAMENTO #");
+    Serial.print(contadorCruzamentos);
+    Serial.println("          ║");
+    Serial.println("╚═══════════════════════════╝");
+    
+    moverFrente(VEL_NORMAL, VEL_NORMAL);
+    delay(TEMPO_CRUZAMENTO);
+  }
+  
+  tempoUltimaLinha = millis();
+}
+
+void tratarGapOuPerdido() {
+  unsigned long tempoSemLinha = millis() - tempoUltimaLinha;
+  
+  // GAP CURTO - Continua na mesma direção
+  if (tempoSemLinha < TEMPO_GAP_CURTO) {
+    estadoAtual = EM_GAP;
+    Serial.println("⋯ GAP detectado - Mantendo direção");
+    moverFrente(VEL_GAP, VEL_GAP);
+  }
+  
+  // GAP LONGO - Busca ativa
+  else if (tempoSemLinha < TEMPO_GAP_LONGO) {
+    estadoAtual = BUSCANDO_LINHA;
+    Serial.println("⚠ BUSCANDO linha perdida...");
+    
+    if (ultimaDirecao == -1) {
+      Serial.println("  └→ Buscando à ESQUERDA");
+      girarEsquerda(VEL_BUSCA);
+    } else if (ultimaDirecao == 1) {
+      Serial.println("  └→ Buscando à DIREITA");
+      girarDireita(VEL_BUSCA);
+    } else {
+      Serial.println("  └→ Avançando devagar");
+      moverFrente(VEL_BUSCA - 30, VEL_BUSCA - 30);
+    }
+  }
+  
+  // MUITO TEMPO SEM LINHA - Manobra de recuperação
+  else {
+    estadoAtual = PERDIDO;
+    Serial.println("✖ LINHA PERDIDA! Manobra de recuperação...");
+    
+    // Tenta voltar girando no sentido oposto
+    if (ultimaDirecao <= 0) {
+      girarDireita(VEL_BUSCA);
+      delay(200);
+    } else {
+      girarEsquerda(VEL_BUSCA);
+      delay(200);
+    }
+  }
+}
+
+void executarCurva90Esquerda() {
+  // Curva fechada 90° - gira no próprio eixo
+  girarEsquerda(VEL_CURVA_FORTE);
+  delay(TEMPO_CURVA_90);
+  
+  // Aguarda encontrar a linha novamente
+  unsigned long inicio = millis();
+  while (millis() - inicio < 1000) {
+    lerSensores();
+    if (sensorC == HIGH || sensorE == HIGH) {
+      Serial.println("  ✓ Linha reencontrada!");
+      break;
+    }
+    girarEsquerda(VEL_CURVA_FORTE);
+    delay(20);
+  }
+}
+
+void executarCurva90Direita() {
+  // Curva fechada 90° - gira no próprio eixo
+  girarDireita(VEL_CURVA_FORTE);
+  delay(TEMPO_CURVA_90);
+  
+  // Aguarda encontrar a linha novamente
+  unsigned long inicio = millis();
+  while (millis() - inicio < 1000) {
+    lerSensores();
+    if (sensorC == HIGH || sensorD == HIGH) {
+      Serial.println("  ✓ Linha reencontrada!");
+      break;
+    }
+    girarDireita(VEL_CURVA_FORTE);
+    delay(20);
+  }
+}
+
+void verificarFimReductor() {
+  if (emReductor) {
+    unsigned long tempoEmReductor = millis() - tempoReductor;
+    if (tempoEmReductor > TEMPO_REDUTOR + 200) {
+      emReductor = false;
+      Serial.println("  ✓ Saiu do redutor - Velocidade normal");
+    }
+  }
+}
+
+void verificarTempo() {
+  unsigned long tempoDecorrido = (millis() - tempoInicio) / 1000;
+  
+  // Aviso aos 180 segundos (3 minutos)
+  if (tempoDecorrido == 180) {
+    Serial.println("\n⏰ ATENÇÃO: 1 minuto restante!\n");
+  }
+  
+  // Aviso aos 210 segundos (3:30)
+  if (tempoDecorrido == 210) {
+    Serial.println("\n⏰ ATENÇÃO: 30 segundos restantes!\n");
+  }
+  
+  // Parada aos 240 segundos (4 minutos)
+  if (tempoDecorrido >= 240) {
+    parar();
+    Serial.println("\n╔═════════════════════════════════╗");
+    Serial.println("║   TEMPO ESGOTADO - 240s         ║");
+    Serial.println("╚═════════════════════════════════╝");
+    imprimirEstatisticas();
+    while(1); // Trava aqui
+  }
+}
+
+void imprimirEstatisticas() {
+  Serial.println("\n========== ESTATÍSTICAS ==========");
+  Serial.print("Cruzamentos detectados: ");
+  Serial.println(contadorCruzamentos);
+  Serial.print("Obstáculos detectados: ");
+  Serial.println(contadorGaps);
+  Serial.print("Tempo total: ");
+  Serial.print((millis() - tempoInicio) / 1000);
+  Serial.println(" segundos");
+  Serial.println("==================================\n");
+}
+
+// ================================================================
+// FUNÇÕES DE LEITURA E MOVIMENTO
+// ================================================================
+
+void lerSensores() {
+  sensorE = digitalRead(SENSOR_ESQ);
+  sensorC = digitalRead(SENSOR_CENTRO);
+  sensorD = digitalRead(SENSOR_DIR);
+}
+
+void moverFrente(int velEsq, int velDir) {
+  digitalWrite(MOTOR_ESQ_IN1, HIGH);
+  digitalWrite(MOTOR_ESQ_IN2, LOW);
+  digitalWrite(MOTOR_DIR_IN3, HIGH);
+  digitalWrite(MOTOR_DIR_IN4, LOW);
+  analogWrite(MOTOR_ESQ_ENA, velEsq);
+  analogWrite(MOTOR_DIR_ENB, velDir);
+}
+
+void girarEsquerda(int velocidade) {
+  digitalWrite(MOTOR_ESQ_IN1, LOW);
+  digitalWrite(MOTOR_ESQ_IN2, HIGH);
+  digitalWrite(MOTOR_DIR_IN3, HIGH);
+  digitalWrite(MOTOR_DIR_IN4, LOW);
+  analogWrite(MOTOR_ESQ_ENA, velocidade);
+  analogWrite(MOTOR_DIR_ENB, velocidade);
+}
+
+void girarDireita(int velocidade) {
+  digitalWrite(MOTOR_ESQ_IN1, HIGH);
+  digitalWrite(MOTOR_ESQ_IN2, LOW);
+  digitalWrite(MOTOR_DIR_IN3, LOW);
+  digitalWrite(MOTOR_DIR_IN4, HIGH);
+  analogWrite(MOTOR_ESQ_ENA, velocidade);
+  analogWrite(MOTOR_DIR_ENB, velocidade);
+}
+
+void parar() {
+  digitalWrite(MOTOR_ESQ_IN1, LOW);
+  digitalWrite(MOTOR_ESQ_IN2, LOW);
+  digitalWrite(MOTOR_DIR_IN3, LOW);
+  digitalWrite(MOTOR_DIR_IN4, LOW);
+  analogWrite(MOTOR_ESQ_ENA, 0);
+  analogWrite(MOTOR_DIR_ENB, 0);
+}
